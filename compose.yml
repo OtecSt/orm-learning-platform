@@ -28,3 +28,8 @@ services:
         condition: service_healthy
 volumes:
   learning-data:
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${LEARNING_SUBNET:-10.231.240.0/24}

@@ -1,0 +1,5 @@
+app:
+  demo: true
+logging:
+  level:
+    org.hibernate.SQL: debug

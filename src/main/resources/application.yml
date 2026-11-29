@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: learning-platform
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+  mvc:
+    problemdetails:
+      enabled: true
+server:
+  port: ${PORT:8080}

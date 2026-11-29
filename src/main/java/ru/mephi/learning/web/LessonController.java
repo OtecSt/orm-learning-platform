@@ -1,0 +1,52 @@
+package ru.mephi.learning.web;
+
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableDefault;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+import ru.mephi.learning.service.LessonService;
+
+@RestController
+@RequiredArgsConstructor
+@RequestMapping("/api/lessons")
+public class LessonController {
+  private final LessonService service;
+
+  @GetMapping
+  public Page<LessonDto.View> list(@PageableDefault(size = 20) Pageable page) {
+    return service.list(page);
+  }
+
+  @GetMapping("/{id}")
+  public LessonDto.View get(@PathVariable long id) {
+    return service.get(id);
+  }
+
+  @PostMapping
+  @ResponseStatus(HttpStatus.CREATED)
+  public LessonDto.View create(@Valid @RequestBody LessonDto.Input input) {
+    return service.create(input);
+  }
+
+  @PutMapping("/{id}")
+  public LessonDto.View update(@PathVariable long id, @Valid @RequestBody LessonDto.Input input) {
+    return service.update(id, input);
+  }
+
+  @DeleteMapping("/{id}")
+  @ResponseStatus(HttpStatus.NO_CONTENT)
+  public void delete(@PathVariable long id) {
+    service.delete(id);
+  }
+}

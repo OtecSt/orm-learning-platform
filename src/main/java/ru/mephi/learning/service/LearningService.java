@@ -14,7 +14,9 @@ import ru.mephi.learning.entity.AnswerOption;
 import ru.mephi.learning.entity.Assignment;
 import ru.mephi.learning.entity.Course;
 import ru.mephi.learning.entity.Enrollment;
+import ru.mephi.learning.entity.EnrollmentEvent;
 import ru.mephi.learning.entity.EnrollmentStatus;
+import ru.mephi.learning.entity.GradeChange;
 import ru.mephi.learning.entity.Question;
 import ru.mephi.learning.entity.QuestionType;
 import ru.mephi.learning.entity.Quiz;
@@ -23,7 +25,9 @@ import ru.mephi.learning.entity.Role;
 import ru.mephi.learning.entity.Submission;
 import ru.mephi.learning.entity.Tag;
 import ru.mephi.learning.entity.User;
+import ru.mephi.learning.repository.EnrollmentEventRepository;
 import ru.mephi.learning.repository.EnrollmentRepository;
+import ru.mephi.learning.repository.GradeChangeRepository;
 import ru.mephi.learning.repository.QuizSubmissionRepository;
 import ru.mephi.learning.repository.SubmissionRepository;
 
@@ -33,10 +37,13 @@ import ru.mephi.learning.repository.SubmissionRepository;
 @Transactional
 public class LearningService {
   private final References references;
+  private final ru.mephi.learning.repository.QuestionRepository questions;
   private final EnrollmentRepository enrollments;
   private final SubmissionRepository submissions;
   private final QuizSubmissionRepository results;
   private final QuizScoring scoring;
+  private final EnrollmentEventRepository enrollmentEvents;
+  private final GradeChangeRepository gradeChanges;
 
   public EnrollmentView enroll(long courseId, long studentId) {
     Course course = references.lock(Course.class, courseId);
@@ -50,11 +57,14 @@ public class LearningService {
       enrollment = new Enrollment();
       enrollment.setCourse(course);
       enrollment.setStudent(student);
+      enrollment.setEnrolledAt(Instant.now());
     }
-    enrollment.setEnrolledAt(Instant.now());
+    enrollment.setLastActivatedAt(Instant.now());
     enrollment.setStatus(EnrollmentStatus.ACTIVE);
     log.info("student_enrolled courseId={} studentId={}", courseId, studentId);
-    return enrollmentView(enrollments.saveAndFlush(enrollment));
+    enrollments.saveAndFlush(enrollment);
+    recordEnrollment(enrollment);
+    return enrollmentView(enrollment);
   }
 
   public void unsubscribe(long courseId, long studentId) {
@@ -63,7 +73,11 @@ public class LearningService {
         enrollments
             .findByCourseIdAndStudentId(courseId, studentId)
             .orElseThrow(() -> ApiFailure.conflict("Student is not enrolled"));
+    if (enrollment.getStatus() == EnrollmentStatus.CANCELLED) {
+      return;
+    }
     enrollment.setStatus(EnrollmentStatus.CANCELLED);
+    recordEnrollment(enrollment);
     log.info("student_unsubscribed courseId={} studentId={}", courseId, studentId);
   }
 
@@ -108,6 +122,23 @@ public class LearningService {
     if (score < 0 || score > assignment.getMaxScore()) {
       throw ApiFailure.invalid("Grade must be between zero and the assignment maximum");
     }
+    GradeChange change = new GradeChange();
+    change.setSubmission(submission);
+    change.setTeacher(teacher);
+    var authentication =
+        org.springframework.security.core.context.SecurityContextHolder.getContext()
+            .getAuthentication();
+    Long actorId = teacherId;
+    if (authentication != null && authentication.getName().matches("[0-9]+")) {
+      actorId = Long.valueOf(authentication.getName());
+    }
+    change.setActorId(actorId);
+    change.setChangedAt(Instant.now());
+    change.setPreviousScore(submission.getScore());
+    change.setPreviousFeedback(submission.getFeedback());
+    change.setScore(score);
+    change.setFeedback(feedback);
+    gradeChanges.save(change);
     submission.setScore(score);
     submission.setFeedback(feedback);
     log.info("work_graded submissionId={} teacherId={} score={}", submissionId, teacherId, score);
@@ -130,7 +161,7 @@ public class LearningService {
     Quiz quiz = references.lock(Quiz.class, quizId);
     activeEnrollment(quiz.getModule().getCourse().getId(), studentId);
     Map<Long, Set<Long>> expected = new HashMap<>();
-    for (Question question : quiz.getQuestions()) {
+    for (Question question : questions.findPaper(quizId)) {
       Set<Long> correct = new HashSet<>();
       Set<Long> allowed = new HashSet<>();
       for (AnswerOption option : question.getOptions()) {
@@ -184,6 +215,55 @@ public class LearningService {
     course.setTags(tags);
   }
 
+  @Transactional(readOnly = true)
+  public List<GradeHistory> gradeHistory(long id) {
+    references.get(Submission.class, id);
+    return gradeChanges.findBySubmissionIdOrderByIdAsc(id).stream()
+        .map(
+            change ->
+                new GradeHistory(
+                    change.getId(),
+                    change.getTeacher().getId(),
+                    change.getActorId(),
+                    change.getChangedAt(),
+                    change.getPreviousScore(),
+                    change.getPreviousFeedback(),
+                    change.getScore(),
+                    change.getFeedback()))
+        .toList();
+  }
+
+  @Transactional(readOnly = true)
+  public List<EnrollmentHistory> enrollmentHistory(long courseId, long studentId) {
+    var enrollment =
+        enrollments
+            .findHistory(courseId, studentId)
+            .orElseThrow(() -> ApiFailure.invalid("Enrollment not found"));
+    return enrollmentEvents.findByEnrollmentIdOrderByIdAsc(enrollment.getId()).stream()
+        .map(event -> new EnrollmentHistory(event.getOccurredAt(), event.getStatus()))
+        .toList();
+  }
+
+  private void recordEnrollment(Enrollment enrollment) {
+    EnrollmentEvent event = new EnrollmentEvent();
+    event.setEnrollment(enrollment);
+    event.setOccurredAt(Instant.now());
+    event.setStatus(enrollment.getStatus());
+    enrollmentEvents.save(event);
+  }
+
+  public record GradeHistory(
+      long id,
+      long teacherId,
+      Long actorId,
+      Instant changedAt,
+      Integer previousScore,
+      String previousFeedback,
+      int score,
+      String feedback) {}
+
+  public record EnrollmentHistory(Instant occurredAt, EnrollmentStatus status) {}
+
   private User student(long id) {
     User student = references.get(User.class, id);
     if (student.getRole() != Role.STUDENT) {
@@ -208,7 +288,11 @@ public class LearningService {
         enrollment.getId(),
         enrollment.getStudent().getId(),
         enrollment.getCourse().getId(),
-        enrollment.getStatus());
+        enrollment.getStatus(),
+        enrollment.getEnrolledAt(),
+        enrollment.getLastActivatedAt() == null
+            ? enrollment.getEnrolledAt()
+            : enrollment.getLastActivatedAt());
   }
 
   private SubmissionView submissionView(Submission submission) {
@@ -234,7 +318,13 @@ public class LearningService {
         result.getTakenAt());
   }
 
-  public record EnrollmentView(long id, long studentId, long courseId, EnrollmentStatus status) {}
+  public record EnrollmentView(
+      long id,
+      long studentId,
+      long courseId,
+      EnrollmentStatus status,
+      Instant enrolledAt,
+      Instant lastActivatedAt) {}
 
   public record SubmissionView(
       long id,

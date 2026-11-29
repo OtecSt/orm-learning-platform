@@ -21,8 +21,10 @@ public class References {
   }
 
   public <T> T lock(Class<T> type, long id) {
-    T entity = get(type, id);
-    entityManager.lock(entity, LockModeType.PESSIMISTIC_WRITE);
+    T entity = entityManager.find(type, id, LockModeType.PESSIMISTIC_WRITE);
+    if (entity == null) {
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND, type.getSimpleName() + " not found");
+    }
     return entity;
   }
 }

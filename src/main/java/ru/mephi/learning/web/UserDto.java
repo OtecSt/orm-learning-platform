@@ -13,7 +13,12 @@ public final class UserDto {
   public record Input(
       @NotBlank @Size(max = 255) String name,
       @NotBlank @Size(max = 255) @Email String email,
-      @NotNull Role role) {}
+      @NotNull Role role,
+      @Size(min = 12, max = 72) String password) {
+    public Input(String name, String email, Role role) {
+      this(name, email, role, null);
+    }
+  }
 
   public record View(Long id, String name, String email, Role role) {}
 

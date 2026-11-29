@@ -6,6 +6,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -35,11 +36,13 @@ public class QuestionController {
 
   @PostMapping
   @ResponseStatus(HttpStatus.CREATED)
+  @PreAuthorize("hasRole('ADMIN') or (@access.edit('quiz', #input.quizId()))")
   public QuestionDto.View create(@Valid @RequestBody QuestionDto.Input input) {
     return service.create(input);
   }
 
   @PutMapping("/{id}")
+  @PreAuthorize("@access.edit('question', #id)")
   public QuestionDto.View update(
       @PathVariable long id, @Valid @RequestBody QuestionDto.Input input) {
     return service.update(id, input);
@@ -47,6 +50,7 @@ public class QuestionController {
 
   @DeleteMapping("/{id}")
   @ResponseStatus(HttpStatus.NO_CONTENT)
+  @PreAuthorize("@access.edit('question', #id)")
   public void delete(@PathVariable long id) {
     service.delete(id);
   }

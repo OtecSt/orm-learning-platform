@@ -16,6 +16,7 @@ public class UserService {
   private final UserRepository repository;
   private final References references;
   private final ModelRules rules;
+  private final org.springframework.security.crypto.password.PasswordEncoder passwords;
 
   @Transactional(readOnly = true)
   public Page<UserDto.View> list(Pageable page) {
@@ -57,5 +58,14 @@ public class UserService {
     entity.setName(input.name());
     entity.setEmail(input.email().trim().toLowerCase(java.util.Locale.ROOT));
     entity.setRole(input.role());
+    if (input.password() != null) {
+      if (input.password().isBlank()
+          || input.password().length() < 12
+          || input.password().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+        throw ApiFailure.invalid(
+            "Password must have at least 12 characters and at most 72 UTF-8 bytes");
+      }
+      entity.setPasswordHash(passwords.encode(input.password()));
+    }
   }
 }

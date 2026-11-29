@@ -36,6 +36,8 @@ public class ApiErrors extends ResponseEntityExceptionHandler {
 
   @ExceptionHandler({
     DataIntegrityViolationException.class,
+    jakarta.persistence.OptimisticLockException.class,
+    jakarta.persistence.PessimisticLockException.class,
     OptimisticLockingFailureException.class
   })
   public ProblemDetail conflict() {

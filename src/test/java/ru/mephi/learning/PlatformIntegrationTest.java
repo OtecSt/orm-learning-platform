@@ -40,11 +40,16 @@ import ru.mephi.learning.entity.Lesson;
 import ru.mephi.learning.repository.CourseRepository;
 import ru.mephi.learning.service.CourseReadService;
 
-@SpringBootTest
+@SpringBootTest(
+    properties = {
+      "spring.jpa.properties.hibernate.generate_statistics=true",
+      "logging.level.org.hibernate.engine.internal.StatisticalLoggingSessionEventListener=OFF"
+    })
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @Testcontainers
 @Transactional
+@org.springframework.security.test.context.support.WithMockUser(roles = "ADMIN")
 class PlatformIntegrationTest {
   @Container @ServiceConnection
   static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:17-alpine");
@@ -377,6 +382,10 @@ class PlatformIntegrationTest {
             start.await(5, TimeUnit.SECONDS);
             return mvc.perform(
                     MockMvcRequestBuilders.post("/api/courses/" + course + "/enrollments")
+                        .with(
+                            org.springframework.security.test.web.servlet.request
+                                .SecurityMockMvcRequestPostProcessors.user("worker")
+                                .roles("ADMIN"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json.writeValueAsBytes(Map.of("studentId", student))))
                 .andReturn()
@@ -393,8 +402,295 @@ class PlatformIntegrationTest {
   }
 
   @Test
-  void schemaContainsFifteenEntities() {
-    assertThat(entityManager.getMetamodel().getEntities()).hasSize(15);
+  void schemaContainsSeventeenEntities() {
+    assertThat(entityManager.getMetamodel().getEntities()).hasSize(17);
+  }
+
+  @Test
+  void reactivationPreservesOriginalEnrollmentDateAndRecordsEvents() throws Exception {
+    var first =
+        call("POST", "/api/courses/" + course + "/enrollments", Map.of("studentId", student), 201);
+    call("DELETE", "/api/courses/" + course + "/enrollments/" + student, null, 204);
+    var restored =
+        call("POST", "/api/courses/" + course + "/enrollments", Map.of("studentId", student), 201);
+    assertThat(restored.get("enrolledAt")).isEqualTo(first.get("enrolledAt"));
+    assertThat(restored.get("id")).isEqualTo(first.get("id"));
+    var events =
+        call("GET", "/api/courses/" + course + "/enrollments/" + student + "/history", null, 200);
+    assertThat(events.size()).isEqualTo(3);
+    assertThat(events.get(0).get("status").asText()).isEqualTo("ACTIVE");
+    assertThat(events.get(1).get("status").asText()).isEqualTo("CANCELLED");
+    assertThat(events.get(2).get("status").asText()).isEqualTo("ACTIVE");
+  }
+
+  @Test
+  void assignmentTermsCannotChangeAfterSubmission() throws Exception {
+    enroll();
+    call(
+        "POST",
+        "/api/assignments/" + assignment + "/submissions",
+        Map.of("studentId", student, "content", "Work"),
+        201);
+    var before = call("GET", "/api/assignments/" + assignment, null, 200);
+    var changed = node(assignmentInput());
+    changed.put("maxScore", 200);
+    call("PUT", "/api/assignments/" + assignment, changed, 409);
+    changed = node(assignmentInput());
+    changed.put("dueDate", "2040-01-01T00:00:00Z");
+    call("PUT", "/api/assignments/" + assignment, changed, 409);
+    assertThat(call("GET", "/api/assignments/" + assignment, null, 200)).isEqualTo(before);
+  }
+
+  @Test
+  void regradingPreservesOldGradeAndFeedback() throws Exception {
+    enroll();
+    long work =
+        create(
+            "assignments/" + assignment + "/submissions",
+            Map.of("studentId", student, "content", "Work"));
+    call(
+        "PUT",
+        "/api/submissions/" + work + "/grade",
+        Map.of("teacherId", teacher, "score", 80, "feedback", "First review"),
+        200);
+    call(
+        "PUT",
+        "/api/submissions/" + work + "/grade",
+        Map.of("teacherId", teacher, "score", 95, "feedback", "Rechecked"),
+        200);
+    var history = call("GET", "/api/submissions/" + work + "/grade-history", null, 200);
+    assertThat(history.size()).isEqualTo(2);
+    assertThat(history.get(0).get("previousScore").isNull()).isTrue();
+    assertThat(history.get(1).get("previousScore").asInt()).isEqualTo(80);
+    assertThat(history.get(1).get("previousFeedback").asText()).isEqualTo("First review");
+    assertThat(history.get(1).get("score").asInt()).isEqualTo(95);
+  }
+
+  @Test
+  void quizPaperLoadsOptionsWithoutAQueryPerQuestion() throws Exception {
+    for (int index = 0; index < 12; index++) {
+      long extraQuestion =
+          create(
+              "questions",
+              Map.of("quizId", quiz, "text", "Question " + index, "type", "SINGLE_CHOICE"));
+      create("answer-options", Map.of("questionId", extraQuestion, "text", "Yes", "correct", true));
+      create("answer-options", Map.of("questionId", extraQuestion, "text", "No", "correct", false));
+    }
+    entityManager.flush();
+    entityManager.clear();
+    var statistics =
+        entityManager
+            .getEntityManagerFactory()
+            .unwrap(org.hibernate.SessionFactory.class)
+            .getStatistics();
+    statistics.clear();
+    var paper = courseRead.paper(quiz);
+    assertThat(paper.questions()).hasSize(13);
+    assertThat(statistics.getPrepareStatementCount()).isLessThanOrEqualTo(4);
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void concurrentSubmissionsCreateOneWork() throws Exception {
+    enroll();
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var start = new CountDownLatch(1);
+      java.util.concurrent.Callable<Integer> request =
+          () -> {
+            start.await(5, TimeUnit.SECONDS);
+            return mvc.perform(
+                    MockMvcRequestBuilders.post("/api/assignments/" + assignment + "/submissions")
+                        .with(
+                            org.springframework.security.test.web.servlet.request
+                                .SecurityMockMvcRequestPostProcessors.user("worker")
+                                .roles("ADMIN"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(
+                            json.writeValueAsBytes(
+                                Map.of("studentId", student, "content", "Work"))))
+                .andReturn()
+                .getResponse()
+                .getStatus();
+          };
+      var first = executor.submit(request);
+      var second = executor.submit(request);
+      start.countDown();
+      assertThat(
+              java.util.List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)))
+          .containsExactlyInAnyOrder(201, 409);
+    }
+    assertThat(call("GET", "/api/assignments/" + assignment + "/submissions", null, 200).size())
+        .isEqualTo(1);
+  }
+
+  @Test
+  void accountsAuthenticateAndCannotImpersonateAnotherStudent() throws Exception {
+    String email = UUID.randomUUID() + "@example.test";
+    String password = UUID.randomUUID().toString();
+    var registration =
+        mvc.perform(
+                MockMvcRequestBuilders.post("/api/auth/register")
+                    .with(
+                        org.springframework.security.test.web.servlet.request
+                            .SecurityMockMvcRequestPostProcessors.anonymous())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(
+                        json.writeValueAsBytes(
+                            Map.of(
+                                "name",
+                                "Student",
+                                "email",
+                                email,
+                                "password",
+                                password,
+                                "role",
+                                "ADMIN"))))
+            .andReturn()
+            .getResponse();
+    assertThat(registration.getStatus()).isEqualTo(201);
+    assertThat(json.readTree(registration.getContentAsString()).get("role").asText())
+        .isEqualTo("STUDENT");
+
+    var basic =
+        org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+            .httpBasic(email, password);
+    var authenticated =
+        mvc.perform(MockMvcRequestBuilders.get("/api/auth/me").with(basic))
+            .andReturn()
+            .getResponse();
+    assertThat(authenticated.getStatus()).isEqualTo(200);
+    assertThat(authenticated.getContentAsString()).doesNotContain("password", "Hash");
+    assertThat(
+            mvc.perform(
+                    MockMvcRequestBuilders.get("/api/users/" + student + "/submissions")
+                        .with(basic))
+                .andReturn()
+                .getResponse()
+                .getStatus())
+        .isEqualTo(403);
+    assertThat(
+            mvc.perform(
+                    MockMvcRequestBuilders.post("/api/courses/" + course + "/enrollments")
+                        .with(basic)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of("studentId", student))))
+                .andReturn()
+                .getResponse()
+                .getStatus())
+        .isEqualTo(403);
+    assertThat(
+            mvc.perform(
+                    MockMvcRequestBuilders.get("/api/auth/me")
+                        .with(
+                            org.springframework.security.test.web.servlet.request
+                                .SecurityMockMvcRequestPostProcessors.httpBasic(
+                                email, "wrong-password")))
+                .andReturn()
+                .getResponse()
+                .getStatus())
+        .isEqualTo(401);
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void concurrentGradesPreserveTheWholeSequence() throws Exception {
+    enroll();
+    long work =
+        create(
+            "assignments/" + assignment + "/submissions",
+            Map.of("studentId", student, "content", "Work"));
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var start = new CountDownLatch(1);
+      java.util.function.IntFunction<java.util.concurrent.Callable<Integer>> request =
+          score ->
+              () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return mvc.perform(
+                        MockMvcRequestBuilders.put("/api/submissions/" + work + "/grade")
+                            .with(
+                                org.springframework.security.test.web.servlet.request
+                                    .SecurityMockMvcRequestPostProcessors.user("worker")
+                                    .roles("ADMIN"))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(
+                                json.writeValueAsBytes(
+                                    Map.of(
+                                        "teacherId",
+                                        teacher,
+                                        "score",
+                                        score,
+                                        "feedback",
+                                        "Review " + score))))
+                    .andReturn()
+                    .getResponse()
+                    .getStatus();
+              };
+      var first = executor.submit(request.apply(80));
+      var second = executor.submit(request.apply(95));
+      start.countDown();
+      assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(200);
+      assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(200);
+    }
+    var history = call("GET", "/api/submissions/" + work + "/grade-history", null, 200);
+    assertThat(history.size()).isEqualTo(2);
+    assertThat(history.get(1).get("previousScore")).isEqualTo(history.get(0).get("score"));
+    var workList = call("GET", "/api/assignments/" + assignment + "/submissions", null, 200);
+    assertThat(workList.get(0).get("score")).isEqualTo(history.get(1).get("score"));
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void editingAnOptionDuringQuizAttemptKeepsAConsistentResult() throws Exception {
+    enroll();
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var start = new CountDownLatch(1);
+      var first =
+          executor.submit(
+              () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return mvc.perform(
+                        MockMvcRequestBuilders.post("/api/quizzes/" + quiz + "/attempts")
+                            .with(
+                                org.springframework.security.test.web.servlet.request
+                                    .SecurityMockMvcRequestPostProcessors.user("worker")
+                                    .roles("ADMIN"))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(attempt(correctOption))))
+                    .andReturn()
+                    .getResponse()
+                    .getStatus();
+              });
+      var second =
+          executor.submit(
+              () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return mvc.perform(
+                        MockMvcRequestBuilders.put("/api/answer-options/" + correctOption)
+                            .with(
+                                org.springframework.security.test.web.servlet.request
+                                    .SecurityMockMvcRequestPostProcessors.user("worker")
+                                    .roles("ADMIN"))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(
+                                json.writeValueAsBytes(
+                                    Map.of(
+                                        "questionId",
+                                        question,
+                                        "text",
+                                        "Clarified",
+                                        "correct",
+                                        true))))
+                    .andReturn()
+                    .getResponse()
+                    .getStatus();
+              });
+      start.countDown();
+      assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(201);
+      assertThat(second.get(10, TimeUnit.SECONDS)).isIn(200, 409);
+    }
+    var result = call("GET", "/api/quizzes/" + quiz + "/attempts", null, 200);
+    assertThat(result.size()).isEqualTo(1);
+    assertThat(result.get(0).get("score").asInt()).isEqualTo(100);
   }
 
   private void enroll() throws Exception {

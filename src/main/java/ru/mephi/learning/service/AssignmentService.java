@@ -17,6 +17,7 @@ public class AssignmentService {
   private final AssignmentRepository repository;
   private final References references;
   private final ModelRules rules;
+  private final ru.mephi.learning.repository.SubmissionRepository submissions;
 
   @Transactional(readOnly = true)
   public Page<AssignmentDto.View> list(Pageable page) {
@@ -41,6 +42,13 @@ public class AssignmentService {
     rules.beforeChange(entity);
     if (entity.getLesson().getId() != input.lessonId()) {
       throw ApiFailure.conflict("Cannot move an existing Assignment to another lesson");
+    }
+    if (submissions.existsByAssignmentId(id)
+        && (!entity.getDueDate().equals(input.dueDate())
+            || entity.getMaxScore() != input.maxScore()
+            || !entity.getDescription().equals(input.description()))) {
+      throw ApiFailure.conflict(
+          "Deadline, task and grading scale are frozen after the first submission");
     }
     apply(entity, input);
     rules.validate(entity);

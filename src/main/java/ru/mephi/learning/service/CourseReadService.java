@@ -20,6 +20,7 @@ public class CourseReadService {
   private final CourseRepository courses;
   private final EntityManager entityManager;
   private final References references;
+  private final ru.mephi.learning.repository.QuestionRepository questions;
 
   public CourseTree structure(long id) {
     var course =
@@ -72,7 +73,7 @@ public class CourseReadService {
     return new QuizPaper(
         quiz.getId(),
         quiz.getTitle(),
-        quiz.getQuestions().stream()
+        questions.findPaper(id).stream()
             .map(
                 question ->
                     new QuestionPaper(

@@ -32,6 +32,8 @@ public class Enrollment extends BaseEntity {
   @Column(nullable = false)
   private Instant enrolledAt;
 
+  @Column private Instant lastActivatedAt;
+
   @Enumerated(EnumType.STRING)
   @Column(nullable = false)
   private EnrollmentStatus status;

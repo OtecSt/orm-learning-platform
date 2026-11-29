@@ -40,6 +40,7 @@ import ru.mephi.learning.web.TagDto;
 import ru.mephi.learning.web.UserDto;
 
 @Component
+@org.springframework.core.annotation.Order(0)
 @RequiredArgsConstructor
 @ConditionalOnProperty(name = "app.demo", havingValue = "true")
 public class DemoData implements ApplicationRunner {

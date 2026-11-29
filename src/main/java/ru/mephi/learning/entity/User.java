@@ -29,6 +29,8 @@ public class User extends BaseEntity {
   @Column(nullable = false)
   private Role role;
 
+  @Column private String passwordHash;
+
   @OneToMany(mappedBy = "teacher", fetch = FetchType.LAZY)
   private List<Course> coursesTaught = new ArrayList<>();
 
